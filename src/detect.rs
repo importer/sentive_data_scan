@@ -3,7 +3,6 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use calamine::{DataRef, Reader, Xlsx};
 use zip::ZipArchive;
 
 use crate::config::Config;
@@ -167,20 +166,6 @@ impl Detector {
             }
             return Ok(ExtractOutcome::Skip("不支持的 Office/WPS 容器格式"));
         }
-
-        // 表格按单元格解析：还原共享字符串，并保留单元格和行的边界。
-        if matches!(extension, "xlsx" | "et") {
-            // calamine 不受下面的解压上限约束，所以先按实际解压量检查。
-            if exceeds_uncompressed_limit(&bytes)
-                .with_context(|| format!("无法解析 Office 容器 {}", path.display()))?
-            {
-                return Ok(ExtractOutcome::Skip("Office 解压体积超过上限"));
-            }
-            let text = extract_xlsx_text(&bytes)
-                .with_context(|| format!("无法解析表格 {}", path.display()))?;
-            return Ok(office_outcome(text, content_hash));
-        }
-
         let cursor = Cursor::new(bytes);
         let mut archive = ZipArchive::new(cursor)
             .with_context(|| format!("无法解析 Office 容器 {}", path.display()))?;
@@ -224,75 +209,20 @@ impl Detector {
                 text.push('\n');
             }
         }
-        Ok(office_outcome(text, content_hash))
-    }
-}
-
-/// 截断超长文本，并包装成抽取结果。
-fn office_outcome(mut text: String, content_hash: String) -> ExtractOutcome {
-    if text.len() > MAX_OFFICE_TEXT_BYTES {
-        let cut = crate::util::floor_char_boundary(&text, MAX_OFFICE_TEXT_BYTES);
-        text.truncate(cut);
-    }
-    if text.trim().is_empty() {
-        return ExtractOutcome::Skip("Office 文档中没有可提取文本");
-    }
-    ExtractOutcome::Content(Extracted {
-        text,
-        content_hash,
-        kind: "office",
-    })
-}
-
-/// 实际解压一遍（数据直接丢弃），判断总量是否超过上限。
-fn exceeds_uncompressed_limit(bytes: &[u8]) -> Result<bool> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut total = 0u64;
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let remaining = MAX_OFFICE_UNCOMPRESSED - total;
-        total += std::io::copy(&mut entry.take(remaining + 1), &mut std::io::sink())?;
-        if total > MAX_OFFICE_UNCOMPRESSED {
-            return Ok(true);
+        if text.len() > MAX_OFFICE_TEXT_BYTES {
+            let cut = crate::util::floor_char_boundary(&text, MAX_OFFICE_TEXT_BYTES);
+            text.truncate(cut);
         }
-    }
-    Ok(false)
-}
 
-/// 按单元格抽取 xlsx/et：同一行用 ` | ` 分隔，不同行换行。
-/// 带小数的数值、日期、布尔值和错误值不输出。
-fn extract_xlsx_text(bytes: &[u8]) -> Result<String> {
-    let mut book: Xlsx<_> = Xlsx::new(Cursor::new(bytes))?;
-    let mut out = String::new();
-
-    for name in book.sheet_names() {
-        // 图表页等没有单元格数据，跳过
-        let Ok(mut cells) = book.worksheet_cells_reader(&name) else {
-            continue;
-        };
-        let mut last_row = None;
-        while let Some(cell) = cells.next_cell()? {
-            let value = match cell.get_value() {
-                DataRef::SharedString(s) => s.to_string(),
-                DataRef::String(s) => s.clone(),
-                DataRef::Int(n) => n.to_string(),
-                // 带小数的数值（时间、金额）不可能是手机号或证件号
-                DataRef::Float(f) if f.fract() == 0.0 => f.to_string(),
-                _ => continue,
-            };
-            let row = cell.get_position().0;
-            if let Some(last) = last_row {
-                out.push_str(if last == row { " | " } else { "\n" });
-            }
-            last_row = Some(row);
-            out.push_str(&value);
-            if out.len() >= MAX_OFFICE_TEXT_BYTES {
-                return Ok(out); // 由 office_outcome 截断
-            }
+        if text.trim().is_empty() {
+            return Ok(ExtractOutcome::Skip("Office 文档中没有可提取文本"));
         }
-        out.push('\n');
+        Ok(ExtractOutcome::Content(Extracted {
+            text,
+            content_hash,
+            kind: "office",
+        }))
     }
-    Ok(out)
 }
 
 pub fn file_extension(path: &Path) -> String {
@@ -306,7 +236,6 @@ pub fn is_office_extension(extension: &str) -> bool {
     matches!(extension, "docx" | "xlsx" | "pptx" | "wps" | "et" | "dps")
 }
 
-/// 仅用于文字和演示文档；表格由 `extract_xlsx_text` 处理。
 fn is_office_content(name: &str, extension: &str) -> bool {
     match extension {
         "docx" | "wps" => {
@@ -316,6 +245,7 @@ fn is_office_content(name: &str, extension: &str) -> bool {
                 || name.starts_with("word/footnotes")
                 || name.starts_with("word/endnotes")
         }
+        "xlsx" | "et" => name == "xl/sharedStrings.xml" || name.starts_with("xl/worksheets/sheet"),
         "pptx" | "dps" => name.starts_with("ppt/slides/slide"),
         _ => false,
     }
