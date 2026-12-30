@@ -166,6 +166,21 @@ impl Detector {
             }
             return Ok(ExtractOutcome::Skip("不支持的 Office/WPS 容器格式"));
         }
+        // XLSX/ET 必须按工作表单元格解析，不能把 XML 标签剥掉后直接拼接。
+        // 否则日期序列号、样式编号、行列编号等结构数据会进入手机号正则。
+        if matches!(extension, "xlsx" | "et") {
+            let text = extract_xlsx_text(&bytes)
+                .with_context(|| format!("解析 Excel 单元格失败 {}", path.display()))?;
+            if text.trim().is_empty() {
+                return Ok(ExtractOutcome::Skip("Excel 工作簿中没有可提取文本"));
+            }
+            return Ok(ExtractOutcome::Content(Extracted {
+                text,
+                content_hash,
+                kind: "office",
+            }));
+        }
+
         let cursor = Cursor::new(bytes);
         let mut archive = ZipArchive::new(cursor)
             .with_context(|| format!("无法解析 Office 容器 {}", path.display()))?;
@@ -223,6 +238,312 @@ impl Detector {
             kind: "office",
         }))
     }
+}
+
+
+/// 按 XLSX 单元格结构提取文本。
+///
+/// 关键原则：
+/// 1. 只读取 sharedStrings 和 worksheet 中的单元格值，不扫描 XML 属性/样式/行列元数据。
+/// 2. 每个单元格以换行分隔，绝不把相邻单元格数字拼成手机号。
+/// 3. 日期格式单元格不扫描底层 Excel 浮点序列号。
+/// 4. 数值单元格只扫描整数；带小数的普通数值不作为手机号候选。
+/// 5. 文本单元格仍完整扫描，保留文本格式存储的手机号/身份证/银行卡。
+fn extract_xlsx_text(bytes: &[u8]) -> Result<String> {
+    let cursor = Cursor::new(bytes.to_vec());
+    let mut archive = ZipArchive::new(cursor).context("无法打开 XLSX ZIP 容器")?;
+
+    let shared_strings = read_zip_xml(&mut archive, "xl/sharedStrings.xml")?
+        .map(|xml| parse_shared_strings(&xml))
+        .unwrap_or_default();
+
+    let date_styles = read_zip_xml(&mut archive, "xl/styles.xml")?
+        .map(|xml| parse_date_styles(&xml))
+        .unwrap_or_default();
+
+    let mut sheet_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| archive.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter(|name| {
+            name.starts_with("xl/worksheets/sheet")
+                && name.ends_with(".xml")
+                && !name.contains("/_rels/")
+        })
+        .collect();
+    sheet_names.sort();
+
+    let mut out = String::new();
+    let mut total = 0u64;
+
+    for sheet_name in sheet_names {
+        if out.len() >= MAX_OFFICE_TEXT_BYTES {
+            break;
+        }
+        let Some(xml) = read_zip_xml(&mut archive, &sheet_name)? else {
+            continue;
+        };
+
+        // 工作表标题只作上下文分隔，不会与单元格内容粘连。
+        out.push_str("\n[工作表] ");
+        out.push_str(&sheet_name);
+        out.push('\n');
+
+        let cell_re = regex::Regex::new(
+            r#"(?s)<c\b(?P<attrs>[^>]*?)(?:/>|>(?P<body>.*?)</c\s*>)"#
+        )?;
+        let v_re = regex::Regex::new(r#"(?s)<v(?:\s[^>]*)?>(.*?)</v\s*>"#)?;
+        let t_re = regex::Regex::new(r#"(?s)<t(?:\s[^>]*)?>(.*?)</t\s*>"#)?;
+        let f_re = regex::Regex::new(r#"(?s)<f(?:\s[^>]*)?>(.*?)</f\s*>"#)?;
+
+        for cell in cell_re.captures_iter(&xml) {
+            if out.len() >= MAX_OFFICE_TEXT_BYTES {
+                break;
+            }
+            let attrs = cell.name("attrs").map(|m| m.as_str()).unwrap_or("");
+            let body = cell.name("body").map(|m| m.as_str()).unwrap_or("");
+
+            let attr_map = parse_xml_attributes(attrs);
+            let cell_type = attr_map.get("t").map(String::as_str).unwrap_or("");
+            let style_index = attr_map
+                .get("s")
+                .and_then(|s| s.parse::<usize>().ok());
+
+            // Excel 日期/时间单元格的 <v> 是序列号（如 45796.139...），不是用户输入的号码。
+            if !matches!(cell_type, "s" | "inlineStr" | "str")
+                && style_index.map(|i| date_styles.contains(&i)).unwrap_or(false)
+            {
+                continue;
+            }
+
+            let value = match cell_type {
+                "s" => {
+                    let index = v_re
+                        .captures(body)
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().trim().parse::<usize>().ok());
+                    index.and_then(|i| shared_strings.get(i).cloned())
+                }
+                "inlineStr" => {
+                    let mut value = String::new();
+                    for t in t_re.captures_iter(body) {
+                        if let Some(m) = t.get(1) {
+                            value.push_str(&decode_xml_text(m.as_str()));
+                        }
+                    }
+                    if value.is_empty() { None } else { Some(value) }
+                }
+                "str" => v_re
+                    .captures(body)
+                    .and_then(|c| c.get(1))
+                    .map(|m| decode_xml_text(m.as_str())),
+                "b" | "e" => None,
+                _ => {
+                    let raw = v_re
+                        .captures(body)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().trim());
+                    raw.and_then(normalize_excel_numeric)
+                }
+            };
+
+            if let Some(value) = value {
+                if !value.trim().is_empty() {
+                    out.push_str(&value);
+                    // 单元格边界必须保留，不能跨单元格拼接数字。
+                    out.push('\n');
+                    total = total.saturating_add(value.len() as u64);
+                }
+            }
+
+            // 公式文本本身不作为敏感数据；<v> 中的缓存计算结果已按单元格类型读取。
+            let _has_formula = f_re.is_match(body);
+            if total > MAX_OFFICE_UNCOMPRESSED {
+                return Err(anyhow::anyhow!("Excel 可提取内容超过上限"));
+            }
+        }
+    }
+
+    if out.len() > MAX_OFFICE_TEXT_BYTES {
+        let cut = crate::util::floor_char_boundary(&out, MAX_OFFICE_TEXT_BYTES);
+        out.truncate(cut);
+    }
+    Ok(out)
+}
+
+/// 读取 ZIP 内的单个 XML 条目，严格限制单条目读取量。
+fn read_zip_xml<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+) -> Result<Option<String>> {
+    let Ok(mut entry) = archive.by_name(name) else {
+        return Ok(None);
+    };
+    if !entry.is_file() {
+        return Ok(None);
+    }
+    let size = entry.size();
+    if size > MAX_OFFICE_ENTRY_BYTES {
+        return Err(anyhow::anyhow!("Excel 内部条目超过大小上限: {}", name));
+    }
+    let mut data = Vec::with_capacity(size.min(8 * 1024 * 1024) as usize);
+    entry
+        .by_ref()
+        .take(MAX_OFFICE_ENTRY_BYTES)
+        .read_to_end(&mut data)?;
+    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+}
+
+fn parse_xml_attributes(input: &str) -> std::collections::HashMap<String, String> {
+    let Ok(re) = regex::Regex::new(r#"([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*"([^"]*)""#) else {
+        return std::collections::HashMap::new();
+    };
+    re.captures_iter(input)
+        .filter_map(|c| Some((c.get(1)?.as_str().to_string(), c.get(2)?.as_str().to_string())))
+        .collect()
+}
+
+fn parse_shared_strings(xml: &str) -> Vec<String> {
+    let Ok(si_re) = regex::Regex::new(r#"(?s)<si(?:\s[^>]*)?>(.*?)</si\s*>"#) else {
+        return Vec::new();
+    };
+    let Ok(t_re) = regex::Regex::new(r#"(?s)<t(?:\s[^>]*)?>(.*?)</t\s*>"#) else {
+        return Vec::new();
+    };
+    si_re
+        .captures_iter(xml)
+        .map(|si| {
+            let body = si.get(1).map(|m| m.as_str()).unwrap_or("");
+            let mut value = String::new();
+            for t in t_re.captures_iter(body) {
+                if let Some(m) = t.get(1) {
+                    value.push_str(&decode_xml_text(m.as_str()));
+                }
+            }
+            value
+        })
+        .collect()
+}
+
+/// 返回 cellXfs 中使用日期/时间格式的 style 索引。
+fn parse_date_styles(xml: &str) -> std::collections::HashSet<usize> {
+    let mut custom_date_ids = std::collections::HashSet::new();
+
+    if let Ok(num_fmt_re) =
+        regex::Regex::new(r#"(?s)<numFmt\b([^>]*)/?>"#)
+    {
+        for cap in num_fmt_re.captures_iter(xml) {
+            let attrs = parse_xml_attributes(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+            if let (Some(id), Some(code)) = (attrs.get("numFmtId"), attrs.get("formatCode")) {
+                if is_date_format_code(code) {
+                    if let Ok(id) = id.parse::<u32>() {
+                        custom_date_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let built_in_date_ids: std::collections::HashSet<u32> =
+        (14u32..=22u32).chain(45u32..=47u32).collect();
+
+    let Ok(xfs_re) = regex::Regex::new(r#"(?s)<cellXfs\b[^>]*>(.*?)</cellXfs\s*>"#) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(xf_re) = regex::Regex::new(r#"<xf\b([^>]*)/?>"#) else {
+        return std::collections::HashSet::new();
+    };
+
+    let Some(xfs) = xfs_re.captures(xml).and_then(|c| c.get(1)) else {
+        return std::collections::HashSet::new();
+    };
+
+    let mut dates = std::collections::HashSet::new();
+    for (index, xf) in xf_re.captures_iter(xfs.as_str()).enumerate() {
+        let attrs = parse_xml_attributes(xf.get(1).map(|m| m.as_str()).unwrap_or(""));
+        let num_fmt_id = attrs
+            .get("numFmtId")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if built_in_date_ids.contains(&num_fmt_id) || custom_date_ids.contains(&num_fmt_id) {
+            dates.insert(index);
+        }
+    }
+    dates
+}
+
+fn is_date_format_code(code: &str) -> bool {
+    // 去掉引号内的文字和转义字符，避免把 "days" 等字面量误判为日期格式。
+    let mut cleaned = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    for ch in code.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if !in_quote {
+            cleaned.push(ch.to_ascii_lowercase());
+        }
+    }
+    cleaned.contains('y')
+        || cleaned.contains('d')
+        || cleaned.contains('h')
+        || cleaned.contains('s')
+        || (cleaned.contains('m') && (cleaned.contains('/') || cleaned.contains(':') || cleaned.contains('-')))
+}
+
+/// 数值单元格归一化：保留整数型号码，丢弃小数数值，避免日期时间序列号的小数部分命中手机号。
+fn normalize_excel_numeric(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(value) = raw.parse::<f64>() {
+        if !value.is_finite() {
+            return None;
+        }
+        if value.fract().abs() > f64::EPSILON {
+            return None;
+        }
+        // 以 13912345678.0 等形式存储的整数手机号仍然保留。
+        if value.abs() <= 9_007_199_254_740_991.0 {
+            return Some(format!("{:.0}", value));
+        }
+    }
+    // 不能解析为浮点数时不把原始 XML 数值片段送入敏感信息规则。
+    None
+}
+
+fn decode_xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'&' {
+            if let Some(end) = input[i..].find(';') {
+                if end <= 12 {
+                    let entity = &input[i..i + end + 1];
+                    if let Some(ch) = decode_entity(entity) {
+                        out.push(ch);
+                        i += end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 pub fn file_extension(path: &Path) -> String {
@@ -626,6 +947,39 @@ mod tests {
         assert!(is_office_content("word/document.xml", "docx"));
         assert!(is_office_content("word/document.xml", "wps"));
         assert!(!is_office_content("word/styles.xml", "docx"));
+    }
+
+    #[test]
+    fn excel_numeric_date_fraction_is_not_scanned_as_phone() {
+        assert_eq!(normalize_excel_numeric("45796.1391234564073"), None);
+        assert_eq!(normalize_excel_numeric("45796.9168171296"), None);
+    }
+
+    #[test]
+    fn excel_integer_phone_is_preserved() {
+        assert_eq!(normalize_excel_numeric("13912345678"), Some("13912345678".to_string()));
+        assert_eq!(normalize_excel_numeric("13912345678.0"), Some("13912345678".to_string()));
+    }
+
+    #[test]
+    fn excel_date_format_codes_are_detected() {
+        assert!(is_date_format_code("yyyy-mm-dd"));
+        assert!(is_date_format_code("m/d/yy h:mm"));
+        assert!(is_date_format_code("hh:mm:ss"));
+        assert!(!is_date_format_code("#,##0.00"));
+    }
+
+    #[test]
+    fn excel_shared_strings_keep_rich_text_runs() {
+        let xml = r#"<sst><si><r><t>手机号：</t></r><r><t>13912345678</t></r></si><si><t>普通文本</t></si></sst>"#;
+        let values = parse_shared_strings(xml);
+        assert_eq!(values[0], "手机号：13912345678");
+        assert_eq!(values[1], "普通文本");
+    }
+
+    #[test]
+    fn excel_xml_entities_are_decoded() {
+        assert_eq!(decode_xml_text("A&amp;B&#x4E2D;&#25991;"), "A&B中文");
     }
 
     #[test]
