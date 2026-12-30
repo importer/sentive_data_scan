@@ -152,19 +152,25 @@ impl Detector {
         let bytes =
             fs::read(path).with_context(|| format!("无法读取 Office 文件 {}", path.display()))?;
         let content_hash = sha256_hex(&bytes);
-        if !bytes.starts_with(b"PK\x03\x04") {
-            if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-                let text = extract_ole2_text(&bytes);
-                if text.trim().is_empty() {
-                    return Ok(ExtractOutcome::Skip("旧版 WPS 文档没有可提取文本"));
-                }
-                return Ok(ExtractOutcome::Content(Extracted {
-                    text,
-                    content_hash,
-                    kind: "wps-ole2",
-                }));
+        if matches!(extension, "xlsx" | "et") {
+            let text = extract_xlsx_text(&bytes)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "解析 Excel 失败，文件：{}，具体原因：{:#}",
+                        path.display(),
+                        error
+                    )
+                })?;
+        
+            if text.trim().is_empty() {
+                return Ok(ExtractOutcome::Skip("Excel 工作簿中没有可提取文本"));
             }
-            return Ok(ExtractOutcome::Skip("不支持的 Office/WPS 容器格式"));
+        
+            return Ok(ExtractOutcome::Content(Extracted {
+                text,
+                content_hash,
+                kind: "office",
+            }));
         }
         // XLSX/ET 必须按工作表单元格解析，不能把 XML 标签剥掉后直接拼接。
         // 否则日期序列号、样式编号、行列编号等结构数据会进入手机号正则。
@@ -388,7 +394,8 @@ fn read_zip_xml<R: Read + std::io::Seek>(
     entry
         .by_ref()
         .take(MAX_OFFICE_ENTRY_BYTES)
-        .read_to_end(&mut data)?;
+        .read_to_end(&mut data)
+        .with_context(|| format!("读取 Excel 内部 XML 条目失败: {}", name))?;
     Ok(Some(String::from_utf8_lossy(&data).into_owned()))
 }
 
