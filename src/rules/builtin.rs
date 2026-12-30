@@ -61,7 +61,7 @@ pub const BUILTIN_RULES: &[RuleSpec] = &[
         category: "contact",
         severity: Severity::Medium,
         // 号段收敛到 13x-19x，校验器再排除 140-144、154 等未分配号段与连号。
-        pattern: r"(?:^|[^0-9])(?:\+?86[ -]?)?(1[3-9][0-9](?:[ -]?[0-9]){8})(?-u:\b)",
+        pattern: r"(?:^|[^0-9.]|(?:^|[^0-9])\.)(?:\+?86[ -]?)?(1[3-9][0-9](?:[ -]?[0-9]{4}){2})(?-u:\b)",
         keywords: &[],
         validators: "phone",
         description: "11 位手机号，支持 +86 与空格/连字符分隔，过滤未分配号段与连号",
