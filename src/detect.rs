@@ -170,7 +170,7 @@ impl Detector {
         // 否则日期序列号、样式编号、行列编号等结构数据会进入手机号正则。
         if matches!(extension, "xlsx" | "et") {
             let text = extract_xlsx_text(&bytes)
-                .with_context(|| format!("解析 Excel 单元格失败 {}", path.display()))?;
+                .with_context(|| {format!("解析 Excel 单元格失败 {}", path.display())})?;
             if text.trim().is_empty() {
                 return Ok(ExtractOutcome::Skip("Excel 工作簿中没有可提取文本"));
             }
