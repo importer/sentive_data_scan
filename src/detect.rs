@@ -21,7 +21,7 @@ const MAX_OFFICE_UNCOMPRESSED: u64 = 64 * 1024 * 1024;
 const MAX_OFFICE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 /// 单个 zip 条目一次性读取的上限；超过部分直接丢弃。
-const MAX_OFFICE_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OFFICE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct Detector {
     rules: RuleSet,
