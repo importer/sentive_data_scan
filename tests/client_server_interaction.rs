@@ -876,14 +876,19 @@ fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
             .unwrap_or(false)
     }));
 
-    // 2. 模拟操作系统自动还原：删除客户端本地 SQLite 数据库文件（及 WAL/SHM）
-    let db_path = cfg.database_path();
-    let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
-
-    // 3. 重启后重新打开空库，验证 agent_id 稳定不变，且能从服务端拉取已上报状态
-    let restored_store = Arc::new(Store::open(&db_path)?);
+    // 2. 模拟系统还原：换一个全新的空数据目录
+    let restored_dir = dir.path().join("cli_restored");
+    std::fs::create_dir_all(&restored_dir)?;
+    let cfg = Arc::new(client_cfg(
+        &restored_dir,
+        &server,
+        "tok-restore-11",
+        vec![scan_dir.clone()],
+        true,
+    ));
+    
+    // 3. 打开空库
+    let restored_store = Arc::new(Store::open(&cfg.database_path())?);
     let restored_identity = Identity::load_or_create(&restored_store, &cfg)?;
     assert_eq!(
         restored_identity.agent_id, initial_agent_id,
