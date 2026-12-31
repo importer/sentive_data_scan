@@ -878,9 +878,18 @@ fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
 
     // 2. 模拟操作系统自动还原：删除客户端本地 SQLite 数据库文件（及 WAL/SHM）
     let db_path = cfg.database_path();
-    let _ = std::fs::remove_file(&db_path);
+    // let _ = std::fs::remove_file(&db_path);
+    // let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    // let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    let mut tries = 0;
+    while let Err(error) = std::fs::remove_file(&db_path) {
+        tries += 1;
+        assert!(tries < 100, "等待 10 秒后仍无法删除旧数据库: {error}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    eprintln!("旧数据库已删除，重试次数: {tries}");
     
     assert!(!db_path.exists(), "诊断A：旧数据库没有删掉");
 
