@@ -881,6 +881,8 @@ fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    
+    assert!(!db_path.exists(), "诊断A：旧数据库没有删掉");
 
     // 3. 重启后重新打开空库，验证 agent_id 稳定不变，且能从服务端拉取已上报状态
     let restored_store = Arc::new(Store::open(&db_path)?);
@@ -888,6 +890,13 @@ fn tc_cs_11_restored_os_syncs_state_without_reuploading() -> Result<()> {
     assert_eq!(
         restored_identity.agent_id, initial_agent_id,
         "系统还原清空本地库后同一机器的 agent_id 应保持一致"
+    );
+
+    assert!(
+    restored_store
+        .reported_keys_for_path(&dunce::canonicalize(&existing_path)?)?
+        .is_empty(),
+    "诊断B：同步前本地库里已经有上报记录"
     );
     assert_eq!(
         sync::sync_state_from_server(&cfg, &restored_store, &restored_identity)?,
